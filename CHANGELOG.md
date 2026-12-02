@@ -2,6 +2,27 @@
 
 All notable changes to ErrorVault WordPress Plugin will be documented in this file.
 
+## [1.12.0] - 2026-12-02
+
+### Fixed
+- **Visitor IPs could be faked.** The health monitor, error reports and the admin last-login record trusted `CF-Connecting-IP` and `X-Forwarded-For` from anyone, so a visitor could choose the IP Error-Vault saw. Now `REMOTE_ADDR` is used unless the connection really comes from Cloudflare (its published ranges) or from a proxy on the site's own network (a loopback or private address). Other proxies can be added with `ERRORVAULT_TRUSTED_PROXIES` (comma-separated) in wp-config.php or the `errorvault_trusted_proxies` filter.
+- **Health monitoring added database load of its own.** Every visit wrote three transients (about six database writes), and counts were lost when visits overlapped. Visits are now counted by appending to small files in Error-Vault's private folder, and a normal visit makes no database writes. Alert cooldowns are kept there too. If the folder can't be created, reports say traffic tracking is unavailable instead of falling back to the database.
+- **The core count was looked up on every visit**, including a `shell_exec('nproc')` on hosts that hide `/proc`. It is now cached for a day.
+
+### Changed
+- **The CPU figure says what it measures.** It is the server's load average, which on shared hosting includes every other site on the machine. Alerts now say so, and give this site's own PHP CPU time per minute and its estimated share of the server's load. Reports carry `cpu.scope: "server"`, `cpu.site_cpu_seconds_per_minute` and `cpu.site_share_percent`.
+- **The 5-minute health report describes the traffic.** Before, `traffic` was a count for the current part-minute. It now covers the last five complete minutes:
+  - requests, average and peak per minute, and unique IPs;
+  - the top IPs (masked as before), with the CPU time each used;
+  - the top user agents, flagged when they look like tools or crawlers;
+  - the top paths, with their CPU time and average response time;
+  - status codes, visit kinds (front, admin, AJAX, REST, cron) and total PHP time.
+
+  Query values are never recorded, only parameter names, so `/?s=anything` groups as `/?s`.
+- **Request-rate and traffic-spike alerts** include the top user agents and IPs. The details are worked out only when an alert is about to be sent, not on every visit over the threshold.
+- wp-admin page views are recorded with their PHP time but still don't count towards the request rate.
+- Deactivating the plugin removes the traffic files.
+
 ## [1.11.1] - 2026-11-18
 
 ### Fixed

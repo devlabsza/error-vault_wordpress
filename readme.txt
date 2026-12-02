@@ -4,7 +4,7 @@ Tags: error logging, debugging, error monitoring, php errors, developer tools, s
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.11.1
+Stable tag: 1.12.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,6 +74,12 @@ Yes! In the settings, you can add exclude patterns. Any error message containing
 Log in to your Error-Vault portal, add your site, and the API token will be displayed in the site settings.
 
 == Changelog ==
+
+= 1.12.0 =
+* Security: visitor IPs come from the connection itself. Cloudflare and proxy headers count only when the request really comes through them. Extra proxies: ERRORVAULT_TRUSTED_PROXIES or the errorvault_trusted_proxies filter.
+* Performance: health monitoring no longer writes to the database on every visit. Visits are counted in small files in Error-Vault's private folder.
+* The CPU alert says it is the whole server's load (on shared hosting that includes other sites), and gives this site's own CPU time and share.
+* The 5-minute health report includes the top IPs (masked), user agents, paths, status codes and PHP time for the last five minutes.
 
 = 1.11.1 =
 * Fixed: a security scan requested from the Error-Vault dashboard was put off by five minutes when the same check-in also delivered a draft page.

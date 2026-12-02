@@ -2,6 +2,11 @@
 /**
  * Health Monitor class for Error-Vault
  * Monitors server health and detects potential issues like DDoS, CPU overload, memory pressure
+ *
+ * Visits are counted by ErrorVault_Traffic (files, not the database). The CPU
+ * figure is the server's load average, which on shared hosting includes every
+ * other site on the machine, so reports and alerts also give this site's own
+ * PHP CPU time and its estimated share of that load.
  */
 
 if (!defined('ABSPATH')) {
@@ -20,14 +25,14 @@ class ErrorVault_Health_Monitor {
      */
     private $api;
 
-    /**
-     * Transient keys
-     */
-    const REQUEST_COUNT_KEY = 'errorvault_request_count';
-    const REQUEST_IPS_KEY = 'errorvault_request_ips';
-    const REQUEST_URLS_KEY = 'errorvault_request_urls';
+    /** Fallback cooldown store when the traffic folder isn't available. */
     const LAST_ALERT_KEY = 'errorvault_last_health_alert';
-    const HEALTH_STATS_KEY = 'errorvault_health_stats';
+
+    /** Autoloaded option caching the core count for a day. */
+    const CPU_CORES_OPTION = 'errorvault_cpu_cores';
+
+    /** Minutes covered by the 5-minute report's traffic summary. */
+    const REPORT_MINUTES = 5;
 
     /**
      * Constructor
@@ -78,48 +83,7 @@ class ErrorVault_Health_Monitor {
      * Track incoming request
      */
     public function track_request() {
-        // Don't track admin requests or AJAX calls (reduce noise)
-        if (is_admin() && !wp_doing_ajax()) {
-            return;
-        }
-
-        $window = $this->get_time_window();
-        $ip = $this->get_client_ip();
-
-        // Increment request count
-        $count_key = self::REQUEST_COUNT_KEY . '_' . $window;
-        $count = (int) get_transient($count_key);
-        set_transient($count_key, $count + 1, 120); // 2 minute expiry
-
-        // Track unique IPs
-        $ips_key = self::REQUEST_IPS_KEY . '_' . $window;
-        $ips = get_transient($ips_key);
-        if (!is_array($ips)) {
-            $ips = array();
-        }
-
-        if (!isset($ips[$ip])) {
-            $ips[$ip] = 0;
-        }
-        $ips[$ip]++;
-        set_transient($ips_key, $ips, 120);
-
-        // Track URLs
-        $urls_key = self::REQUEST_URLS_KEY . '_' . $window;
-        $urls = get_transient($urls_key);
-        if (!is_array($urls)) {
-            $urls = array();
-        }
-
-        $request_uri = isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/';
-        // Normalize URL (remove query strings for grouping)
-        $url_path = strtok($request_uri, '?');
-        
-        if (!isset($urls[$url_path])) {
-            $urls[$url_path] = 0;
-        }
-        $urls[$url_path]++;
-        set_transient($urls_key, $urls, 120);
+        ErrorVault_Traffic::start_request();
 
         // Track request start time for response time calculation
         if (!defined('ERRORVAULT_REQUEST_START')) {
@@ -128,39 +92,65 @@ class ErrorVault_Health_Monitor {
     }
 
     /**
-     * Run health checks on each request
+     * Run health checks on each request.
+     *
+     * The checks themselves are cheap (load average, memory, two file sizes).
+     * The cooldown is read only when a threshold is crossed, and the details
+     * (top IPs, paths, this site's CPU share) are worked out only for an alert
+     * that is actually about to be sent.
      */
     public function run_health_checks() {
-        $alerts = array();
+        $due = array();
 
-        // Check CPU load
-        $cpu_alert = $this->check_cpu_load();
-        if ($cpu_alert) {
-            $alerts[] = $cpu_alert;
+        $cpu = $this->cpu_condition();
+        if ($cpu) {
+            $due['cpu_overload'] = $cpu;
         }
 
-        // Check memory usage
         $memory_alert = $this->check_memory_usage();
         if ($memory_alert) {
-            $alerts[] = $memory_alert;
+            $due['memory_pressure'] = $memory_alert;
         }
 
-        // Check request rate (potential DDoS)
-        $ddos_alert = $this->check_request_rate();
-        if ($ddos_alert) {
-            $alerts[] = $ddos_alert;
+        $rate = $this->rate_condition();
+        if ($rate) {
+            $due[$rate['type']] = $rate;
         }
 
-        // Send alerts if any (with rate limiting)
-        if (!empty($alerts)) {
-            $this->send_health_alerts($alerts);
+        if (empty($due)) {
+            return;
+        }
+
+        $last = $this->read_cooldowns();
+        $cooldown = isset($this->settings['alert_cooldown']) ? (int) $this->settings['alert_cooldown'] : 300;
+        $now = time();
+        $alerts = array();
+
+        foreach ($due as $type => $condition) {
+            if (isset($last[$type]) && ($now - $last[$type]) < $cooldown) {
+                continue;
+            }
+            $alert = $this->build_alert($type, $condition);
+            if ($alert) {
+                $alerts[] = $alert;
+                $last[$type] = $now;
+            }
+        }
+
+        if (empty($alerts)) {
+            return;
+        }
+
+        $this->write_cooldowns($last);
+        foreach ($alerts as $alert) {
+            $this->api->send_health_alert($alert);
         }
     }
 
     /**
-     * Check CPU load
+     * Is the server's load over the threshold? Returns the raw figures or null.
      */
-    private function check_cpu_load() {
+    private function cpu_condition() {
         if (!function_exists('sys_getloadavg')) {
             return null;
         }
@@ -177,27 +167,167 @@ class ErrorVault_Health_Monitor {
 
         $load_ratio = $cpu_cores > 0 ? $load[0] / $cpu_cores : $load[0];
 
-        if ($load_ratio >= $threshold) {
+        if ($load_ratio < $threshold) {
+            return null;
+        }
+
+        return array(
+            'load' => $load,
+            'cores' => $cpu_cores,
+            'ratio' => $load_ratio,
+            'threshold' => $threshold,
+        );
+    }
+
+    /**
+     * Is the request rate over the threshold, or a sudden spike? Uses only the
+     * visit counts of this minute and the last.
+     */
+    private function rate_condition() {
+        $current_count = ErrorVault_Traffic::count(ErrorVault_Traffic::minute());
+        $prev_count = ErrorVault_Traffic::count(ErrorVault_Traffic::minute(-1));
+
+        $rate_threshold = isset($this->settings['request_rate_threshold'])
+            ? (int) $this->settings['request_rate_threshold']
+            : 100; // Default: 100 requests per minute
+
+        $spike_threshold = isset($this->settings['request_spike_threshold'])
+            ? (float) $this->settings['request_spike_threshold']
+            : 3.0; // Default: 3x normal rate
+
+        if ($current_count >= $rate_threshold) {
+            return array('type' => 'high_request_rate', 'current' => $current_count, 'previous' => $prev_count, 'threshold' => $rate_threshold);
+        }
+
+        if ($prev_count > 10 && $current_count >= ($prev_count * $spike_threshold)) {
+            return array('type' => 'traffic_spike', 'current' => $current_count, 'previous' => $prev_count, 'threshold' => $rate_threshold);
+        }
+
+        return null;
+    }
+
+    /**
+     * Turn a crossed threshold into the alert sent to Error-Vault.
+     */
+    private function build_alert($type, array $c) {
+        if ('memory_pressure' === $type) {
+            return $c;
+        }
+
+        if ('cpu_overload' === $type) {
+            $load = $c['load'];
+            $site = ErrorVault_Traffic::summarize(ErrorVault_Traffic::last_minutes(self::REPORT_MINUTES), 5);
+            $share = $this->site_share_percent($site['php']['cpu_seconds_per_minute'], $load[1]);
+
             return array(
                 'type' => 'cpu_overload',
-                'severity' => $load_ratio >= ($threshold * 1.5) ? 'critical' : 'warning',
+                'severity' => $c['ratio'] >= ($c['threshold'] * 1.5) ? 'critical' : 'warning',
                 'message' => sprintf(
-                    'High CPU load detected: %.2f (%.1f%% of capacity)',
+                    'Server load average is %.2f on %d CPU core%s (%.0f%% of capacity). This is the whole server; on shared hosting it includes other sites. This site used %s CPU-seconds a minute over the last %d minutes%s.',
                     $load[0],
-                    $load_ratio * 100
+                    $c['cores'],
+                    1 === $c['cores'] ? '' : 's',
+                    $c['ratio'] * 100,
+                    $this->format_number($site['php']['cpu_seconds_per_minute']),
+                    self::REPORT_MINUTES,
+                    null === $share ? '' : sprintf(', about %s%% of that load', $this->format_number($share))
                 ),
                 'data' => array(
+                    'scope' => 'server',
                     'load_1min' => $load[0],
                     'load_5min' => $load[1],
                     'load_15min' => $load[2],
-                    'cpu_cores' => $cpu_cores,
-                    'load_ratio' => round($load_ratio, 2),
-                    'threshold' => $threshold,
+                    'cpu_cores' => $c['cores'],
+                    'load_ratio' => round($c['ratio'], 2),
+                    'threshold' => $c['threshold'],
+                    'site_cpu_seconds_per_minute' => $site['php']['cpu_seconds_per_minute'],
+                    'site_share_percent' => $share,
+                    'requests_per_minute' => $site['requests_per_minute'],
+                    'top_ips' => $site['top_ips'],
+                    'top_paths' => $site['top_paths'],
                 ),
             );
         }
 
-        return null;
+        // high_request_rate / traffic_spike: details of this minute so far.
+        $now = ErrorVault_Traffic::summarize(array(ErrorVault_Traffic::minute()), 10);
+        $unique_ips = $now['unique_ips'];
+        $top_urls = array();
+        foreach ($now['top_paths'] as $p) {
+            $top_urls[] = array('url' => $p['path'], 'requests' => $p['requests']);
+        }
+
+        if ('high_request_rate' === $type) {
+            return array(
+                'type' => 'high_request_rate',
+                'severity' => $c['current'] >= ($c['threshold'] * 2) ? 'critical' : 'warning',
+                'message' => sprintf(
+                    'High request rate detected: %d requests/min from %d unique IPs',
+                    $c['current'],
+                    $unique_ips
+                ),
+                'data' => array(
+                    'requests_per_minute' => $c['current'],
+                    'unique_ips' => $unique_ips,
+                    'top_ips' => array_slice($now['top_ips'], 0, 5),
+                    'top_urls' => $top_urls,
+                    'top_user_agents' => array_slice($now['top_user_agents'], 0, 5),
+                    'threshold' => $c['threshold'],
+                    'potential_ddos' => $unique_ips < 10 && $c['current'] > $c['threshold'] * 2,
+                ),
+            );
+        }
+
+        return array(
+            'type' => 'traffic_spike',
+            'severity' => 'warning',
+            'message' => sprintf(
+                'Traffic spike detected: %d requests (%.1fx increase)',
+                $c['current'],
+                $c['current'] / $c['previous']
+            ),
+            'data' => array(
+                'current_rate' => $c['current'],
+                'previous_rate' => $c['previous'],
+                'increase_factor' => round($c['current'] / $c['previous'], 1),
+                'unique_ips' => $unique_ips,
+                'top_ips' => array_slice($now['top_ips'], 0, 5),
+                'top_urls' => $top_urls,
+                'top_user_agents' => array_slice($now['top_user_agents'], 0, 5),
+            ),
+        );
+    }
+
+    /**
+     * This site's share of the server's load, as a percentage. A load average
+     * of L means roughly L processes wanting a CPU, i.e. about L*60
+     * CPU-seconds of demand a minute. Rough (load also counts processes waiting
+     * on disk), so it's labelled an estimate wherever it is shown.
+     */
+    private function site_share_percent($site_cpu_per_minute, $load_5min) {
+        if ($load_5min <= 0) {
+            return null;
+        }
+        return round(min(100, ($site_cpu_per_minute / ($load_5min * 60)) * 100), 1);
+    }
+
+    private function format_number($n) {
+        return $n >= 10 ? (string) round($n) : (string) round($n, 1);
+    }
+
+    /** Last alert time per type: from the traffic folder, else a transient. */
+    private function read_cooldowns() {
+        $state = ErrorVault_Traffic::read_state('alerts');
+        if (null === $state) {
+            $state = get_transient(self::LAST_ALERT_KEY);
+        }
+        return is_array($state) ? $state : array();
+    }
+
+    private function write_cooldowns(array $last) {
+        if (!ErrorVault_Traffic::write_state('alerts', $last)) {
+            set_transient(self::LAST_ALERT_KEY, $last, 3600);
+        }
     }
 
     /**
@@ -242,123 +372,6 @@ class ErrorVault_Health_Monitor {
     }
 
     /**
-     * Check request rate for potential DDoS
-     */
-    private function check_request_rate() {
-        $window = $this->get_time_window();
-        $prev_window = $this->get_time_window(-1);
-
-        // Get current minute request count
-        $current_count = (int) get_transient(self::REQUEST_COUNT_KEY . '_' . $window);
-        $prev_count = (int) get_transient(self::REQUEST_COUNT_KEY . '_' . $prev_window);
-
-        // Get thresholds from settings
-        $rate_threshold = isset($this->settings['request_rate_threshold'])
-            ? (int) $this->settings['request_rate_threshold']
-            : 100; // Default: 100 requests per minute
-
-        $spike_threshold = isset($this->settings['request_spike_threshold'])
-            ? (float) $this->settings['request_spike_threshold']
-            : 3.0; // Default: 3x normal rate
-
-        // Check absolute threshold
-        if ($current_count >= $rate_threshold) {
-            // Get unique IPs
-            $ips = get_transient(self::REQUEST_IPS_KEY . '_' . $window);
-            $unique_ips = is_array($ips) ? count($ips) : 0;
-            $top_ips = $this->get_top_ips($ips, 5);
-
-            // Get top URLs
-            $urls = get_transient(self::REQUEST_URLS_KEY . '_' . $window);
-            $top_urls = $this->get_top_urls($urls, 10);
-
-            return array(
-                'type' => 'high_request_rate',
-                'severity' => $current_count >= ($rate_threshold * 2) ? 'critical' : 'warning',
-                'message' => sprintf(
-                    'High request rate detected: %d requests/min from %d unique IPs',
-                    $current_count,
-                    $unique_ips
-                ),
-                'data' => array(
-                    'requests_per_minute' => $current_count,
-                    'unique_ips' => $unique_ips,
-                    'top_ips' => $top_ips,
-                    'top_urls' => $top_urls,
-                    'threshold' => $rate_threshold,
-                    'potential_ddos' => $unique_ips < 10 && $current_count > $rate_threshold * 2,
-                ),
-            );
-        }
-
-        // Check for sudden spike
-        if ($prev_count > 10 && $current_count >= ($prev_count * $spike_threshold)) {
-            $ips = get_transient(self::REQUEST_IPS_KEY . '_' . $window);
-            $unique_ips = is_array($ips) ? count($ips) : 0;
-
-            // Get top URLs
-            $urls = get_transient(self::REQUEST_URLS_KEY . '_' . $window);
-            $top_urls = $this->get_top_urls($urls, 10);
-
-            return array(
-                'type' => 'traffic_spike',
-                'severity' => 'warning',
-                'message' => sprintf(
-                    'Traffic spike detected: %d requests (%.1fx increase)',
-                    $current_count,
-                    $current_count / $prev_count
-                ),
-                'data' => array(
-                    'current_rate' => $current_count,
-                    'previous_rate' => $prev_count,
-                    'increase_factor' => round($current_count / $prev_count, 1),
-                    'unique_ips' => $unique_ips,
-                    'top_urls' => $top_urls,
-                ),
-            );
-        }
-
-        return null;
-    }
-
-    /**
-     * Send health alerts to Error-Vault
-     */
-    private function send_health_alerts($alerts) {
-        // Rate limit alerts (max 1 per type per 5 minutes)
-        $last_alerts = get_transient(self::LAST_ALERT_KEY);
-        if (!is_array($last_alerts)) {
-            $last_alerts = array();
-        }
-
-        $alerts_to_send = array();
-        $now = time();
-
-        foreach ($alerts as $alert) {
-            $type = $alert['type'];
-            $cooldown = isset($this->settings['alert_cooldown'])
-                ? (int) $this->settings['alert_cooldown']
-                : 300; // 5 minutes default
-
-            if (!isset($last_alerts[$type]) || ($now - $last_alerts[$type]) >= $cooldown) {
-                $alerts_to_send[] = $alert;
-                $last_alerts[$type] = $now;
-            }
-        }
-
-        if (empty($alerts_to_send)) {
-            return;
-        }
-
-        set_transient(self::LAST_ALERT_KEY, $last_alerts, 3600);
-
-        // Send each alert
-        foreach ($alerts_to_send as $alert) {
-            $this->api->send_health_alert($alert);
-        }
-    }
-
-    /**
      * Send periodic health report (even when everything is OK)
      */
     public function send_periodic_health_report() {
@@ -366,6 +379,7 @@ class ErrorVault_Health_Monitor {
             return;
         }
 
+        ErrorVault_Traffic::cleanup(ErrorVault_Traffic::minute());
         $health_data = $this->get_current_health_status();
         $this->api->send_health_report($health_data);
     }
@@ -374,10 +388,11 @@ class ErrorVault_Health_Monitor {
      * Get current health status
      */
     public function get_current_health_status() {
-        $window = $this->get_time_window();
-
         // CPU info
         $load = function_exists('sys_getloadavg') ? sys_getloadavg() : array(0, 0, 0);
+        if (!is_array($load)) {
+            $load = array(0, 0, 0);
+        }
         $cpu_cores = $this->get_cpu_cores();
 
         // Memory info
@@ -385,10 +400,11 @@ class ErrorVault_Health_Monitor {
         $memory_peak = memory_get_peak_usage(true);
         $memory_limit = $this->get_memory_limit_bytes();
 
-        // Request info
-        $request_count = (int) get_transient(self::REQUEST_COUNT_KEY . '_' . $window);
-        $ips = get_transient(self::REQUEST_IPS_KEY . '_' . $window);
-        $unique_ips = is_array($ips) ? count($ips) : 0;
+        // Traffic over the last few complete minutes
+        $tracking = ErrorVault_Traffic::available();
+        $traffic = ErrorVault_Traffic::summarize(ErrorVault_Traffic::last_minutes(self::REPORT_MINUTES), 10);
+        $traffic['tracking'] = $tracking ? 'files' : 'unavailable';
+        $site_cpu = $traffic['php']['cpu_seconds_per_minute'];
 
         // Disk info
         $disk_free = function_exists('disk_free_space') ? @disk_free_space(ABSPATH) : 0;
@@ -397,11 +413,14 @@ class ErrorVault_Health_Monitor {
         return array(
             'timestamp' => current_time('mysql'),
             'cpu' => array(
+                'scope' => 'server',
                 'load_1min' => $load[0] ?? 0,
                 'load_5min' => $load[1] ?? 0,
                 'load_15min' => $load[2] ?? 0,
                 'cores' => $cpu_cores,
                 'load_percent' => $cpu_cores > 0 ? round(($load[0] / $cpu_cores) * 100, 1) : 0,
+                'site_cpu_seconds_per_minute' => $site_cpu,
+                'site_share_percent' => $this->site_share_percent($site_cpu, $load[1] ?? 0),
             ),
             'memory' => array(
                 'usage' => $memory_usage,
@@ -419,16 +438,13 @@ class ErrorVault_Health_Monitor {
                 'total_formatted' => $this->format_bytes($disk_total),
                 'used_percent' => $disk_total > 0 ? round((($disk_total - $disk_free) / $disk_total) * 100, 1) : 0,
             ),
-            'traffic' => array(
-                'requests_per_minute' => $request_count,
-                'unique_ips' => $unique_ips,
-            ),
+            'traffic' => $traffic,
             'wordpress' => array(
                 'version' => get_bloginfo('version'),
                 'php_version' => PHP_VERSION,
                 'active_plugins' => count(get_option('active_plugins', array())),
             ),
-            'status' => $this->calculate_overall_status($load, $memory_usage, $memory_limit, $request_count),
+            'status' => $this->calculate_overall_status($load, $memory_usage, $memory_limit, $traffic['peak_per_minute']),
         );
     }
 
@@ -458,100 +474,9 @@ class ErrorVault_Health_Monitor {
     }
 
     /**
-     * Get time window (minute-based)
-     */
-    private function get_time_window($offset = 0) {
-        return floor(time() / 60) + $offset;
-    }
-
-    /**
-     * Get client IP address
-     */
-    private function get_client_ip() {
-        $ip_keys = array(
-            'HTTP_CF_CONNECTING_IP', // Cloudflare
-            'HTTP_X_FORWARDED_FOR',
-            'HTTP_X_REAL_IP',
-            'REMOTE_ADDR',
-        );
-
-        foreach ($ip_keys as $key) {
-            if (!empty($_SERVER[$key])) {
-                $ip = $_SERVER[$key];
-                // Handle comma-separated IPs (X-Forwarded-For)
-                if (strpos($ip, ',') !== false) {
-                    $ip = trim(explode(',', $ip)[0]);
-                }
-                if (filter_var($ip, FILTER_VALIDATE_IP)) {
-                    return $ip;
-                }
-            }
-        }
-
-        return 'unknown';
-    }
-
-    /**
-     * Get top IPs by request count
-     */
-    private function get_top_ips($ips, $limit = 5) {
-        if (!is_array($ips) || empty($ips)) {
-            return array();
-        }
-
-        arsort($ips);
-        $top = array_slice($ips, 0, $limit, true);
-
-        $result = array();
-        foreach ($top as $ip => $count) {
-            // Partially mask IP for privacy
-            $masked_ip = $this->mask_ip($ip);
-            $result[] = array(
-                'ip' => $masked_ip,
-                'requests' => $count,
-            );
-        }
-
-        return $result;
-    }
-
-    /**
-     * Mask IP address for privacy
-     */
-    private function mask_ip($ip) {
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-            $parts = explode('.', $ip);
-            return $parts[0] . '.' . $parts[1] . '.xxx.xxx';
-        } elseif (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-            return substr($ip, 0, 10) . ':xxxx:xxxx';
-        }
-        return 'xxx.xxx.xxx.xxx';
-    }
-
-    /**
-     * Get top URLs by request count
-     */
-    private function get_top_urls($urls, $limit = 10) {
-        if (!is_array($urls) || empty($urls)) {
-            return array();
-        }
-
-        arsort($urls);
-        $top = array_slice($urls, 0, $limit, true);
-
-        $result = array();
-        foreach ($top as $url => $count) {
-            $result[] = array(
-                'url' => $url,
-                'requests' => $count,
-            );
-        }
-
-        return $result;
-    }
-
-    /**
-     * Get number of CPU cores
+     * Number of CPU cores, cached for a day in an autoloaded option. Reading it
+     * on every visit cost a /proc/cpuinfo read, or a shell_exec('nproc') on
+     * hosts whose open_basedir hides /proc.
      */
     private function get_cpu_cores() {
         static $cores = null;
@@ -560,14 +485,26 @@ class ErrorVault_Health_Monitor {
             return $cores;
         }
 
+        $cached = get_option(self::CPU_CORES_OPTION);
+        if (is_array($cached) && !empty($cached['cores']) && isset($cached['at']) && $cached['at'] > time() - DAY_IN_SECONDS) {
+            $cores = (int) $cached['cores'];
+            return $cores;
+        }
+
+        $cores = $this->detect_cpu_cores();
+        update_option(self::CPU_CORES_OPTION, array('cores' => $cores, 'at' => time()), true);
+        return $cores;
+    }
+
+    private function detect_cpu_cores() {
         // Try /proc/cpuinfo (Linux)
         if (@is_file('/proc/cpuinfo')) {
             $cpuinfo = @file_get_contents('/proc/cpuinfo');
             if ($cpuinfo !== false) {
                 preg_match_all('/^processor/m', $cpuinfo, $matches);
-                $cores = count($matches[0]);
-                if ($cores > 0) {
-                    return $cores;
+                $count = count($matches[0]);
+                if ($count > 0) {
+                    return $count;
                 }
             }
         }
@@ -576,8 +513,7 @@ class ErrorVault_Health_Monitor {
         if (function_exists('shell_exec')) {
             $nproc = @shell_exec('nproc 2>/dev/null');
             if ($nproc !== null && is_numeric(trim($nproc))) {
-                $cores = (int) trim($nproc);
-                return $cores;
+                return (int) trim($nproc);
             }
         }
 
@@ -585,14 +521,13 @@ class ErrorVault_Health_Monitor {
         if (function_exists('shell_exec')) {
             $sysctl = @shell_exec('sysctl -n hw.ncpu 2>/dev/null');
             if ($sysctl !== null && is_numeric(trim($sysctl))) {
-                $cores = (int) trim($sysctl);
-                return $cores;
+                return (int) trim($sysctl);
             }
         }
 
-        $cores = 1; // Default fallback
-        return $cores;
+        return 1; // Default fallback
     }
+
 
     /**
      * Get memory limit in bytes
@@ -732,5 +667,6 @@ class ErrorVault_Health_Monitor {
      */
     public static function deactivate() {
         wp_clear_scheduled_hook('errorvault_health_check_cron');
+        ErrorVault_Traffic::purge();
     }
 }

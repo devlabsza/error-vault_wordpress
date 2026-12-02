@@ -15,8 +15,11 @@ jobs:
       - run: php -l includes/class-errorvault-security-hardening.php
       - run: php -l includes/class-errorvault-content-drafts.php
       - run: php -l includes/class-errorvault-security-actions.php
+      - run: php -l includes/class-errorvault-traffic.php
+      - run: php -l includes/class-errorvault-health-monitor.php
       - run: php tests/security-scanner-test.php
       - run: php tests/backup-restorer-test.php
       - run: php tests/security-hardening-test.php
       - run: php tests/content-drafts-test.php
       - run: php tests/scanner-poll-test.php
+      - run: php tests/traffic-test.php

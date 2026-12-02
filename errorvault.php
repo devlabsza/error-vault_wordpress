@@ -3,7 +3,7 @@
  * Plugin Name: Error-Vault
  * Plugin URI: https://error-vault.com
  * Description: Send PHP errors to your Error-Vault dashboard for centralized error monitoring.
- * Version: 1.11.1
+ * Version: 1.12.0
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author: Error-Vault
@@ -19,7 +19,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define plugin constants
-define('ERRORVAULT_VERSION', '1.11.1');
+define('ERRORVAULT_VERSION', '1.12.0');
 define('ERRORVAULT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('ERRORVAULT_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('ERRORVAULT_PLUGIN_BASENAME', plugin_basename(__FILE__));
@@ -29,6 +29,7 @@ require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-admin.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-error-handler.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-api.php';
+require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-traffic.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-health-monitor.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-security-scanner.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-security-actions.php';
@@ -40,6 +41,9 @@ require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-backup-manager.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-db-exporter.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-backup-helpers.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-backup-restorer.php';
+
+// Note this PHP process's CPU use now, so each visit's line can give the CPU time it used.
+ErrorVault_Traffic::boot();
 
 /**
  * Initialize the plugin

@@ -318,12 +318,7 @@ class ErrorVault_Security_Scanner {
     }
 
     private static function client_ip() {
-        foreach (array('HTTP_CF_CONNECTING_IP', 'REMOTE_ADDR') as $key) {
-            if (!empty($_SERVER[$key]) && filter_var(wp_unslash($_SERVER[$key]), FILTER_VALIDATE_IP)) {
-                return sanitize_text_field(wp_unslash($_SERVER[$key]));
-            }
-        }
-        return '';
+        return ErrorVault_Traffic::client_ip();
     }
 
     private static function api_token() {
