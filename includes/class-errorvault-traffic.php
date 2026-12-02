@@ -50,9 +50,6 @@ class ErrorVault_Traffic {
     /** @var array|null getrusage() when the plugin loaded. */
     private static $start_usage = null;
 
-    /** @var bool Was this visit counted towards the request rate? */
-    private static $counted = false;
-
     /** @var string Kind of visit: front, admin, ajax, cron or rest. */
     private static $kind = 'front';
 
@@ -73,22 +70,42 @@ class ErrorVault_Traffic {
      * @return string The IP, or '' when even REMOTE_ADDR isn't an IP.
      */
     public static function client_ip($server = null) {
+        $found = self::client_ip_details($server);
+        return $found['ip'];
+    }
+
+    /**
+     * client_ip() plus where the IP came from: 'remote_addr', 'cloudflare' or
+     * 'proxy'. 'ignored_forwarding' is true when the request carried forwarding
+     * headers that weren't trusted. Many such requests mean the site is behind a
+     * proxy Error-Vault doesn't know about (Sucuri, CloudFront, a host's load
+     * balancer), so every visitor shows as the proxy's IP until it is added
+     * as a trusted proxy.
+     *
+     * @return array{ip: string, source: string, ignored_forwarding: bool}
+     */
+    public static function client_ip_details($server = null) {
         $server = is_array($server) ? $server : $_SERVER;
         $remote = isset($server['REMOTE_ADDR']) ? trim((string) $server['REMOTE_ADDR']) : '';
+        $forwarded = !empty($server['HTTP_CF_CONNECTING_IP']) || !empty($server['HTTP_X_FORWARDED_FOR']) || !empty($server['HTTP_X_REAL_IP']);
+        $result = function ($ip, $source, $ignored = false) {
+            return array('ip' => $ip, 'source' => $source, 'ignored_forwarding' => $ignored);
+        };
+
         if (!filter_var($remote, FILTER_VALIDATE_IP)) {
-            return '';
+            return $result('', 'none');
         }
 
         if (!empty($server['HTTP_CF_CONNECTING_IP']) && self::ip_in_ranges($remote, self::CLOUDFLARE_RANGES)) {
             $cf = trim((string) $server['HTTP_CF_CONNECTING_IP']);
             if (filter_var($cf, FILTER_VALIDATE_IP)) {
-                return $cf;
+                return $result($cf, 'cloudflare');
             }
         }
 
         $trusted = self::trusted_proxies();
         if (!self::is_trusted_proxy($remote, $trusted)) {
-            return $remote;
+            return $result($remote, 'remote_addr', $forwarded);
         }
 
         // Walk X-Forwarded-For from the right (the hop nearest us) past our own
@@ -100,7 +117,7 @@ class ErrorVault_Traffic {
                     break;
                 }
                 if (!self::is_trusted_proxy($hop, $trusted)) {
-                    return $hop;
+                    return $result($hop, 'proxy');
                 }
             }
         }
@@ -108,11 +125,11 @@ class ErrorVault_Traffic {
         if (!empty($server['HTTP_X_REAL_IP'])) {
             $real = trim((string) $server['HTTP_X_REAL_IP']);
             if (filter_var($real, FILTER_VALIDATE_IP)) {
-                return $real;
+                return $result($real, 'proxy');
             }
         }
 
-        return $remote;
+        return $result($remote, 'remote_addr');
     }
 
     /** Extra proxy ranges from wp-config.php or the filter. */
@@ -209,7 +226,6 @@ class ErrorVault_Traffic {
                 self::forget_dir();
                 return;
             }
-            self::$counted = true;
             clearstatcache(true, $file);
             if (1 === (int) @filesize($file)) {
                 // First visit of this minute: tidy up old minute files.
@@ -237,17 +253,19 @@ class ErrorVault_Traffic {
             ? (int) round((microtime(true) - (float) $_SERVER['REQUEST_TIME_FLOAT']) * 1000)
             : 0;
         $status = function_exists('http_response_code') ? (int) http_response_code() : 0;
+        $who = self::client_ip_details();
 
         $line = self::detail_line(array(
             'time' => time(),
             'kind' => self::$kind,
-            'ip' => self::client_ip(),
+            'ip' => $who['ip'],
             'method' => isset($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : '',
             'status' => $status,
             'wall_ms' => max(0, $wall_ms),
             'cpu_ms' => self::cpu_ms_since_boot(),
             'path' => self::path_of(isset($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/'),
             'ua' => isset($_SERVER['HTTP_USER_AGENT']) ? $_SERVER['HTTP_USER_AGENT'] : '',
+            'ip_source' => substr($who['source'], 0, 1) . ($who['ignored_forwarding'] ? '!' : ''),
         ));
         @file_put_contents($file, $line, FILE_APPEND | LOCK_EX);
     }
@@ -268,6 +286,7 @@ class ErrorVault_Traffic {
             (int) $f['cpu_ms'],
             $clean($f['path'], 200),
             $clean($f['ua'], 200),
+            $clean(isset($f['ip_source']) ? $f['ip_source'] : '', 2),
         )) . "\n";
     }
 
@@ -369,10 +388,13 @@ class ErrorVault_Traffic {
         $paths = array();
         $statuses = array('2xx' => 0, '3xx' => 0, '4xx' => 0, '5xx' => 0, 'other' => 0);
         $kinds = array();
+        $sources = array();
+        $ignored = 0;
         $wall = 0;
         $cpu = 0;
         $lines = 0;
         $capped = false;
+        $source_names = array('r' => 'remote_addr', 'c' => 'cloudflare', 'p' => 'proxy', 'n' => 'none');
 
         foreach ($minutes as $i => $m) {
             if ($counts[$i] > self::MAX_DETAIL_LINES) {
@@ -396,6 +418,13 @@ class ErrorVault_Traffic {
                 $wall += (int) $wall_ms;
                 $cpu += (int) $cpu_ms;
                 $kinds[$kind] = (isset($kinds[$kind]) ? $kinds[$kind] : 0) + 1;
+
+                $src = isset($f[9]) ? $f[9] : '';
+                $src_name = isset($source_names[substr($src, 0, 1)]) ? $source_names[substr($src, 0, 1)] : 'unknown';
+                $sources[$src_name] = (isset($sources[$src_name]) ? $sources[$src_name] : 0) + 1;
+                if ('!' === substr($src, 1, 1)) {
+                    $ignored++;
+                }
 
                 $s = (int) $status;
                 $bucket = ($s >= 200 && $s < 600) ? intdiv($s, 100) . 'xx' : 'other';
@@ -467,6 +496,11 @@ class ErrorVault_Traffic {
             'top_paths' => $top_paths,
             'status_codes' => $statuses,
             'kinds' => $kinds,
+            // Where visitor IPs came from, and how many requests carried
+            // forwarding headers that weren't trusted. A high share of those
+            // means an unknown proxy: every visitor looks like the proxy.
+            'ip_sources' => $sources,
+            'ignored_forwarding_headers' => $ignored,
             'php' => array(
                 'wall_seconds' => round($wall / 1000, 2),
                 'cpu_seconds' => round($cpu / 1000, 2),
@@ -505,7 +539,17 @@ class ErrorVault_Traffic {
         if (null === $file) {
             return false;
         }
-        return false !== @file_put_contents($file, json_encode($data), LOCK_EX);
+        // Write then rename, so a reader never sees a half-written file (which
+        // would read as "no cooldowns" and let an alert repeat).
+        $tmp = $file . '.' . getmypid() . '.tmp';
+        if (false === @file_put_contents($tmp, json_encode($data))) {
+            return false;
+        }
+        if (!@rename($tmp, $file)) {
+            @unlink($tmp);
+            return false;
+        }
+        return true;
     }
 
     /* ------------------------------------------------------------------

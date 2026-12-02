@@ -124,26 +124,28 @@ class ErrorVault_Health_Monitor {
         $last = $this->read_cooldowns();
         $cooldown = isset($this->settings['alert_cooldown']) ? (int) $this->settings['alert_cooldown'] : 300;
         $now = time();
-        $alerts = array();
 
-        foreach ($due as $type => $condition) {
+        foreach (array_keys($due) as $type) {
             if (isset($last[$type]) && ($now - $last[$type]) < $cooldown) {
-                continue;
-            }
-            $alert = $this->build_alert($type, $condition);
-            if ($alert) {
-                $alerts[] = $alert;
+                unset($due[$type]);
+            } else {
                 $last[$type] = $now;
             }
         }
 
-        if (empty($alerts)) {
+        if (empty($due)) {
             return;
         }
 
+        // Claim the cooldown before the slower work of building the alerts, so
+        // visits arriving meanwhile (a flood, say) don't each build and send one.
         $this->write_cooldowns($last);
-        foreach ($alerts as $alert) {
-            $this->api->send_health_alert($alert);
+
+        foreach ($due as $type => $condition) {
+            $alert = $this->build_alert($type, $condition);
+            if ($alert) {
+                $this->api->send_health_alert($alert);
+            }
         }
     }
 
@@ -249,9 +251,13 @@ class ErrorVault_Health_Monitor {
             );
         }
 
-        // high_request_rate / traffic_spike: details of this minute so far.
-        $now = ErrorVault_Traffic::summarize(array(ErrorVault_Traffic::minute()), 10);
+        // high_request_rate / traffic_spike. Detail lines are written when a
+        // visit finishes, so this minute alone misses visits still running;
+        // the previous minute is included, and the share of visits with
+        // details is reported so a thin sample isn't taken as a few IPs.
+        $now = ErrorVault_Traffic::summarize(array(ErrorVault_Traffic::minute(-1), ErrorVault_Traffic::minute()), 10);
         $unique_ips = $now['unique_ips'];
+        $coverage = $now['requests'] > 0 ? min(1, $now['detailed_requests'] / $now['requests']) : 0;
         $top_urls = array();
         foreach ($now['top_paths'] as $p) {
             $top_urls[] = array('url' => $p['path'], 'requests' => $p['requests']);
@@ -273,7 +279,9 @@ class ErrorVault_Health_Monitor {
                     'top_urls' => $top_urls,
                     'top_user_agents' => array_slice($now['top_user_agents'], 0, 5),
                     'threshold' => $c['threshold'],
-                    'potential_ddos' => $unique_ips < 10 && $c['current'] > $c['threshold'] * 2,
+                    'potential_ddos' => $coverage >= 0.8 && $unique_ips < 10 && $c['current'] > $c['threshold'] * 2,
+                    'detail_coverage_percent' => (int) round($coverage * 100),
+                    'ignored_forwarding_headers' => $now['ignored_forwarding_headers'],
                 ),
             );
         }
@@ -294,6 +302,7 @@ class ErrorVault_Health_Monitor {
                 'top_ips' => array_slice($now['top_ips'], 0, 5),
                 'top_urls' => $top_urls,
                 'top_user_agents' => array_slice($now['top_user_agents'], 0, 5),
+                'detail_coverage_percent' => (int) round($coverage * 100),
             ),
         );
     }
@@ -668,5 +677,7 @@ class ErrorVault_Health_Monitor {
     public static function deactivate() {
         wp_clear_scheduled_hook('errorvault_health_check_cron');
         ErrorVault_Traffic::purge();
+        delete_option(ErrorVault_Traffic::DIR_OPTION);
+        delete_option(self::CPU_CORES_OPTION);
     }
 }

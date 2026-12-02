@@ -6,6 +6,7 @@ All notable changes to ErrorVault WordPress Plugin will be documented in this fi
 
 ### Fixed
 - **Visitor IPs could be faked.** The health monitor, error reports and the admin last-login record trusted `CF-Connecting-IP` and `X-Forwarded-For` from anyone, so a visitor could choose the IP Error-Vault saw. Now `REMOTE_ADDR` is used unless the connection really comes from Cloudflare (its published ranges) or from a proxy on the site's own network (a loopback or private address). Other proxies can be added with `ERRORVAULT_TRUSTED_PROXIES` (comma-separated) in wp-config.php or the `errorvault_trusted_proxies` filter.
+  - **Sites behind another proxy** (Sucuri, CloudFront or a host's load balancer on public addresses) will now see that proxy's IP for every visitor until it is added. The health report shows this: `traffic.ip_sources` says where IPs came from, and `traffic.ignored_forwarding_headers` counts visits whose forwarding headers weren't trusted.
 - **Health monitoring added database load of its own.** Every visit wrote three transients (about six database writes), and counts were lost when visits overlapped. Visits are now counted by appending to small files in Error-Vault's private folder, and a normal visit makes no database writes. Alert cooldowns are kept there too. If the folder can't be created, reports say traffic tracking is unavailable instead of falling back to the database.
 - **The core count was looked up on every visit**, including a `shell_exec('nproc')` on hosts that hide `/proc`. It is now cached for a day.
 
@@ -19,7 +20,10 @@ All notable changes to ErrorVault WordPress Plugin will be documented in this fi
   - status codes, visit kinds (front, admin, AJAX, REST, cron) and total PHP time.
 
   Query values are never recorded, only parameter names, so `/?s=anything` groups as `/?s`.
-- **Request-rate and traffic-spike alerts** include the top user agents and IPs. The details are worked out only when an alert is about to be sent, not on every visit over the threshold.
+- **Request-rate and traffic-spike alerts** include the top user agents and IPs.
+  - The details are worked out only when an alert is about to be sent, not on every visit over the threshold.
+  - The cooldown is claimed before that work, so visits arriving during a flood don't each send one.
+  - Details cover this minute and the last. A visit's details are written when it finishes, so `detail_coverage_percent` says how many counted visits they cover, and `potential_ddos` is set only when that is at least 80%.
 - wp-admin page views are recorded with their PHP time but still don't count towards the request rate.
 - Deactivating the plugin removes the traffic files.
 

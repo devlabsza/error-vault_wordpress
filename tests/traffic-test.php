@@ -89,12 +89,21 @@ try {
     check('41.203.xxx.xxx' === ErrorVault_Traffic::mask_ip('41.203.18.14'), 'IPv4 is masked to two parts');
     check('2001:0db8:0000:0000:xxxx:xxxx' === ErrorVault_Traffic::mask_ip('2001:db8::1'), 'Compressed IPv6 is masked to four groups');
 
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_FOR' => '9.9.9.9'));
+    check('remote_addr' === $d['source'] && true === $d['ignored_forwarding'], 'Untrusted forwarding headers are reported as ignored');
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '203.0.113.9'));
+    check('remote_addr' === $d['source'] && false === $d['ignored_forwarding'], 'A direct visit has nothing ignored');
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '172.70.1.1', 'HTTP_CF_CONNECTING_IP' => '1.2.3.4'));
+    check('cloudflare' === $d['source'], 'Cloudflare source is reported');
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '8.8.8.8'));
+    check('proxy' === $d['source'], 'Trusted proxy source is reported');
+
     /* ---------------- Paths and lines ---------------- */
     check('/?page&s' === ErrorVault_Traffic::path_of('/?s=secret+search&page=2'), 'Query values are dropped and keys sorted');
     check('/shop' === ErrorVault_Traffic::path_of('/shop'), 'Plain paths are unchanged');
     check('/?s' === ErrorVault_Traffic::path_of('?s=x'), 'An empty path becomes /');
     $line = ErrorVault_Traffic::detail_line(array('time' => 1, 'kind' => 'front', 'ip' => '1.1.1.1', 'method' => 'get', 'status' => 200, 'wall_ms' => 5, 'cpu_ms' => 3, 'path' => "/a\tb", 'ua' => "evil\nUA\tx"));
-    check(9 === count(explode("\t", rtrim($line, "\n"))) && 1 === substr_count($line, "\n"), 'Tabs and newlines in fields cannot break the line format');
+    check(10 === count(explode("\t", rtrim($line, "\n"))) && 1 === substr_count($line, "\n"), 'Tabs and newlines in fields cannot break the line format');
 
     /* ---------------- Counting and summaries ---------------- */
     $minute = ErrorVault_Traffic::minute();
@@ -119,6 +128,18 @@ try {
     check(1 === count($none) && true === $none[0]['bot'], 'An empty user agent is shown as (none) and flagged');
     check(1 === $s['kinds']['admin'] && 9 === $s['kinds']['front'], 'Visit kinds are counted');
     check(isset($s['php']['cpu_seconds_per_minute']), 'PHP time is summarised');
+    check(10 === $s['ip_sources']['remote_addr'] && 0 === $s['ignored_forwarding_headers'], 'IP sources are counted');
+
+    // A site behind an unknown proxy: forwarding headers ignored on every visit.
+    $proxy_minute = $minute - 6;
+    $lines = '';
+    foreach (array('r!', 'r!', 'r!', 'c') as $src) {
+        $lines .= ErrorVault_Traffic::detail_line(array('time' => 1, 'kind' => 'front', 'ip' => '203.0.113.50', 'method' => 'GET', 'status' => 200, 'wall_ms' => 10, 'cpu_ms' => 5, 'path' => '/', 'ua' => 'x', 'ip_source' => $src));
+    }
+    file_put_contents($dir . '/d-' . $proxy_minute, $lines);
+    $p = ErrorVault_Traffic::summarize(array($proxy_minute));
+    check(3 === $p['ignored_forwarding_headers'] && 1 === $p['ip_sources']['cloudflare'] && 3 === $p['ip_sources']['remote_addr'], 'Ignored forwarding headers are counted');
+    @unlink($dir . '/d-' . $proxy_minute);
 
     // Lines stop past the cap; the count goes on.
     file_put_contents($dir . '/c-' . ($minute - 3), str_repeat('.', ErrorVault_Traffic::MAX_DETAIL_LINES + 5));
@@ -139,6 +160,7 @@ try {
     check(array() === ErrorVault_Traffic::read_state('alerts'), 'Missing state reads as empty');
     ErrorVault_Traffic::write_state('alerts', array('cpu_overload' => 123));
     check(array('cpu_overload' => 123) === ErrorVault_Traffic::read_state('alerts'), 'State round-trips');
+    check(array() === glob($dir . '/*.tmp'), 'State is written via a temp file that is renamed into place');
     @unlink($dir . '/state-alerts.json');
 
     /* ---------------- Health monitor ---------------- */
@@ -161,6 +183,19 @@ try {
     $rate = $GLOBALS['ev_sent'][array_search('high_request_rate', $types, true)];
     check(9 === $rate['data']['requests_per_minute'] && '203.0.xxx.xxx' === $rate['data']['top_ips'][0]['ip'], 'Rate alert has the count and top IPs');
     check(!empty($rate['data']['top_user_agents']), 'Rate alert has user agents');
+    check(100 === $rate['data']['detail_coverage_percent'] && false === $rate['data']['potential_ddos'], 'Full coverage, below the DDoS level');
+
+    // Many visits still running (counted, no detail line yet): a thin sample
+    // must not be reported as a DDoS from a handful of IPs.
+    file_put_contents($dir . '/c-' . $minute, str_repeat('.', 40), FILE_APPEND);
+    @unlink($dir . '/state-alerts.json');
+    $GLOBALS['ev_sent'] = array();
+    $monitor->run_health_checks();
+    $types = array_column($GLOBALS['ev_sent'], 'type');
+    $thin = $GLOBALS['ev_sent'][array_search('high_request_rate', $types, true)];
+    check(49 === $thin['data']['requests_per_minute'] && $thin['data']['detail_coverage_percent'] < 30, 'Coverage reflects visits without details yet');
+    check(false === $thin['data']['potential_ddos'], 'No DDoS verdict from a thin sample');
+    check('critical' === $thin['severity'], 'Severity still follows the count');
 
     $GLOBALS['ev_sent'] = array();
     $monitor->run_health_checks();
