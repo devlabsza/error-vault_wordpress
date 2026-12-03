@@ -79,6 +79,7 @@ Log in to your Error-Vault portal, add your site, and the API token will be disp
 * Security: visitor IPs come from the connection itself. Cloudflare and proxy headers count only when the request really comes through them. Extra proxies: ERRORVAULT_TRUSTED_PROXIES or the errorvault_trusted_proxies filter.
 * Performance: health monitoring no longer writes to the database on every visit. Visits are counted in small files in Error-Vault's private folder.
 * The CPU alert says it is the whole server's load (on shared hosting that includes other sites), and gives this site's own CPU time and share.
+* Fixed: false "CPU overload" alerts on shared hosting. When the server's core count can't be read, the plugin no longer assumes one core (which made any busy shared server look overloaded); it sends no CPU alert and reports the core count as unknown.
 * The 5-minute health report includes the top IPs (masked), user agents, paths, status codes and PHP time for the last five minutes.
 
 = 1.11.1 =

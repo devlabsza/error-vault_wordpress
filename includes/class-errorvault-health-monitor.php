@@ -25,6 +25,9 @@ class ErrorVault_Health_Monitor {
      */
     private $api;
 
+    /** Core count for this request; 0 = couldn't be read. */
+    private $cpu_cores = null;
+
     /** Fallback cooldown store when the traffic folder isn't available. */
     const LAST_ALERT_KEY = 'errorvault_last_health_alert';
 
@@ -163,11 +166,19 @@ class ErrorVault_Health_Monitor {
         }
 
         $cpu_cores = $this->get_cpu_cores();
+        if ($cpu_cores < 1) {
+            // Core count unknown (shared hosts often hide /proc and turn off
+            // shell_exec). The server's load can't be compared with its
+            // capacity, so there's nothing to alert on. Dividing by a guessed
+            // single core made every busy shared server look overloaded.
+            return null;
+        }
+
         $threshold = isset($this->settings['cpu_load_threshold'])
             ? (float) $this->settings['cpu_load_threshold']
             : 2.0; // Default: alert when load > 2x cores
 
-        $load_ratio = $cpu_cores > 0 ? $load[0] / $cpu_cores : $load[0];
+        $load_ratio = $load[0] / $cpu_cores;
 
         if ($load_ratio < $threshold) {
             return null;
@@ -426,8 +437,11 @@ class ErrorVault_Health_Monitor {
                 'load_1min' => $load[0] ?? 0,
                 'load_5min' => $load[1] ?? 0,
                 'load_15min' => $load[2] ?? 0,
-                'cores' => $cpu_cores,
-                'load_percent' => $cpu_cores > 0 ? round(($load[0] / $cpu_cores) * 100, 1) : 0,
+                // null when the core count couldn't be read: the load can't
+                // be given as a share of capacity then.
+                'cores' => $cpu_cores > 0 ? $cpu_cores : null,
+                'cores_known' => $cpu_cores > 0,
+                'load_percent' => $cpu_cores > 0 ? round(($load[0] / $cpu_cores) * 100, 1) : null,
                 'site_cpu_seconds_per_minute' => $site_cpu,
                 'site_share_percent' => $this->site_share_percent($site_cpu, $load[1] ?? 0),
             ),
@@ -462,7 +476,8 @@ class ErrorVault_Health_Monitor {
      */
     private function calculate_overall_status($load, $memory_usage, $memory_limit, $request_count) {
         $cpu_cores = $this->get_cpu_cores();
-        $load_ratio = $cpu_cores > 0 ? $load[0] / $cpu_cores : $load[0];
+        // Unknown core count: leave load out rather than guess one core.
+        $load_ratio = $cpu_cores > 0 ? $load[0] / $cpu_cores : 0;
         $memory_percent = $memory_limit > 0 ? ($memory_usage / $memory_limit) * 100 : 0;
 
         $rate_threshold = isset($this->settings['request_rate_threshold'])
@@ -488,16 +503,19 @@ class ErrorVault_Health_Monitor {
      * hosts whose open_basedir hides /proc.
      */
     private function get_cpu_cores() {
-        static $cores = null;
-
-        if ($cores !== null) {
-            return $cores;
+        if ($this->cpu_cores !== null) {
+            return $this->cpu_cores;
         }
+        $this->cpu_cores = $this->read_cpu_cores();
+        return $this->cpu_cores;
+    }
 
+    private function read_cpu_cores() {
+        // 0 means "couldn't be read" and is cached too, so a host that hides
+        // the count isn't probed (shell_exec and all) on every visit.
         $cached = get_option(self::CPU_CORES_OPTION);
-        if (is_array($cached) && !empty($cached['cores']) && isset($cached['at']) && $cached['at'] > time() - DAY_IN_SECONDS) {
-            $cores = (int) $cached['cores'];
-            return $cores;
+        if (is_array($cached) && isset($cached['cores'], $cached['at']) && is_numeric($cached['cores']) && $cached['at'] > time() - DAY_IN_SECONDS) {
+            return (int) $cached['cores'];
         }
 
         $cores = $this->detect_cpu_cores();
@@ -505,6 +523,7 @@ class ErrorVault_Health_Monitor {
         return $cores;
     }
 
+    /** Number of cores, or 0 when no method could read it. */
     private function detect_cpu_cores() {
         // Try /proc/cpuinfo (Linux)
         if (@is_file('/proc/cpuinfo')) {
@@ -515,6 +534,15 @@ class ErrorVault_Health_Monitor {
                 if ($count > 0) {
                     return $count;
                 }
+            }
+        }
+
+        // Try /sys (Linux): "0-31" or "0,2-5"
+        if (@is_file('/sys/devices/system/cpu/online')) {
+            $online = @file_get_contents('/sys/devices/system/cpu/online');
+            $count = $online !== false ? $this->count_cpu_list(trim($online)) : 0;
+            if ($count > 0) {
+                return $count;
             }
         }
 
@@ -534,7 +562,26 @@ class ErrorVault_Health_Monitor {
             }
         }
 
-        return 1; // Default fallback
+        // Windows
+        $env = (int) getenv('NUMBER_OF_PROCESSORS');
+        if ($env > 0) {
+            return $env;
+        }
+
+        return 0; // Unknown. Not 1: see cpu_condition().
+    }
+
+    /** Counts a Linux CPU list such as "0-3,8,10-11". */
+    private function count_cpu_list($list) {
+        $count = 0;
+        foreach (explode(',', $list) as $part) {
+            if (preg_match('/^(\d+)-(\d+)$/', $part, $m)) {
+                $count += max(0, (int) $m[2] - (int) $m[1] + 1);
+            } elseif (preg_match('/^\d+$/', $part)) {
+                $count++;
+            }
+        }
+        return $count;
     }
 
 

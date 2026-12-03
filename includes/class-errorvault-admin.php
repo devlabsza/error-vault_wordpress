@@ -337,7 +337,7 @@ class ErrorVault_Admin {
                                     value="<?php echo esc_attr($settings['cpu_load_threshold'] ?? 2.0); ?>"
                                     min="0.5" max="10" step="0.1" class="small-text">
                                 <span>× CPU cores</span>
-                                <p class="description"><?php _e('Alert when load average exceeds this multiple of CPU cores (e.g., 2.0 = 200% capacity).', 'errorvault'); ?></p>
+                                <p class="description"><?php _e('Alert when load average exceeds this multiple of CPU cores (e.g., 2.0 = 200% capacity). The load average is the whole server\'s. If the plugin can\'t read the core count, which is common on shared hosting, it sends no CPU alerts.', 'errorvault'); ?></p>
                             </td>
                         </tr>
 

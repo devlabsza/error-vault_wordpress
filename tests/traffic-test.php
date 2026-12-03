@@ -213,6 +213,41 @@ try {
 
     // Cached core count is used (no detection) while fresh.
     check(2 === $status['cpu']['cores'], 'Core count comes from the cached option');
+    check(true === $status['cpu']['cores_known'] && is_float($status['cpu']['load_percent']), 'Known cores give a load percentage');
+
+    // Core count unknown (shared host hiding /proc, no shell_exec): no CPU
+    // alert at all, whatever the load, and the report says so instead of
+    // dividing by a guessed single core.
+    $GLOBALS['ev_options']['errorvault_cpu_cores'] = array('cores' => 0, 'at' => time());
+    @unlink($dir . '/state-alerts.json');
+    $GLOBALS['ev_sent'] = array();
+    $unknown = new ErrorVault_Health_Monitor(); // threshold 0.0 still forces any known-core load over the line
+    $unknown->run_health_checks();
+    check(!in_array('cpu_overload', array_column($GLOBALS['ev_sent'], 'type'), true), 'No CPU alert when the core count is unknown');
+    check(in_array('high_request_rate', array_column($GLOBALS['ev_sent'], 'type'), true), 'Other alerts still go out when cores are unknown');
+    $status = $unknown->get_current_health_status();
+    check(null === $status['cpu']['cores'] && false === $status['cpu']['cores_known'] && null === $status['cpu']['load_percent'], 'Report gives no cores or load percentage when unknown');
+    check(array('cores' => 0) === array_intersect_key($GLOBALS['ev_options']['errorvault_cpu_cores'], array('cores' => 1)), 'A cached unknown is reused, not re-detected on every visit');
+
+    // Overall status leaves load out when cores are unknown.
+    $overall = new ReflectionMethod('ErrorVault_Health_Monitor', 'calculate_overall_status');
+    $overall->setAccessible(true);
+    check('healthy' === $overall->invoke($unknown, array(50.0, 50.0, 50.0), 1, 100, 0), 'Unknown cores: a high server load alone is not a warning');
+    check('critical' === $overall->invoke($monitor, array(50.0, 50.0, 50.0), 1, 100, 0), 'Known cores: the same load is still critical');
+
+    // CPU lists from /sys/devices/system/cpu/online.
+    $list = new ReflectionMethod('ErrorVault_Health_Monitor', 'count_cpu_list');
+    $list->setAccessible(true);
+    check(32 === $list->invoke($monitor, '0-31') && 6 === $list->invoke($monitor, '0,2-5,8') && 1 === $list->invoke($monitor, '0') && 0 === $list->invoke($monitor, ''), 'CPU lists are counted');
+
+    // A stale cache is detected again; detection never invents a single core.
+    $GLOBALS['ev_options']['errorvault_cpu_cores'] = array('cores' => 0, 'at' => time() - 2 * DAY_IN_SECONDS);
+    $fresh = new ErrorVault_Health_Monitor();
+    $status = $fresh->get_current_health_status();
+    check($GLOBALS['ev_options']['errorvault_cpu_cores']['at'] > time() - 60, 'A day-old core count is detected again');
+    $detected = $GLOBALS['ev_options']['errorvault_cpu_cores']['cores'];
+    check(is_int($detected) && $detected >= 0, 'Detection returns a count or 0');
+    $GLOBALS['ev_options']['errorvault_cpu_cores'] = array('cores' => 2, 'at' => time());
 
     // A recent failure to create the folder is not retried on every visit.
     ErrorVault_Traffic::set_dir(null);
