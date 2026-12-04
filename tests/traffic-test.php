@@ -85,6 +85,12 @@ try {
     check(!ErrorVault_Traffic::ip_in_ranges('104.24.0.0', array('104.16.0.0/13')), 'First address after a /13 does not match');
     check(!ErrorVault_Traffic::ip_in_ranges('::ffff:104.16.0.1', array('104.16.0.0/13')), 'IPv6 never matches an IPv4 range');
     check(ErrorVault_Traffic::ip_in_ranges('203.0.113.5', array('203.0.113.5')), 'A bare IP in the list matches itself');
+    foreach (array('203.0.113.0/', '203.0.113.0/abc', '203.0.113.0/0', '203.0.113.0/-8', '203.0.113.0/33', '203.0.113.0/ 8x') as $bad) {
+        check(!ErrorVault_Traffic::ip_in_ranges('8.8.8.8', array($bad)), "A malformed range ({$bad}) trusts nothing");
+    }
+    check(!ErrorVault_Traffic::ip_in_ranges('2001:db8::1', array('2001:db8::/129')), 'An IPv6 prefix over 128 is skipped');
+    check(ErrorVault_Traffic::ip_in_ranges('203.0.113.77', array('203.0.113.0/abc', '203.0.113.0/24')), 'A valid range after a malformed one still matches');
+    check(ErrorVault_Traffic::ip_in_ranges('203.0.113.77', array('203.0.113.0/ 24')), 'Spaces around the prefix are allowed');
 
     check('41.203.xxx.xxx' === ErrorVault_Traffic::mask_ip('41.203.18.14'), 'IPv4 is masked to two parts');
     check('2001:0db8:0000:0000:xxxx:xxxx' === ErrorVault_Traffic::mask_ip('2001:db8::1'), 'Compressed IPv6 is masked to four groups');
@@ -95,6 +101,14 @@ try {
     check('remote_addr' === $d['source'] && false === $d['ignored_forwarding'], 'A direct visit has nothing ignored');
     $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '172.70.1.1', 'HTTP_CF_CONNECTING_IP' => '1.2.3.4'));
     check('cloudflare' === $d['source'], 'Cloudflare source is reported');
+    // Cloudflare -> local nginx -> PHP: REMOTE_ADDR is local, our proxy's hop is Cloudflare.
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '1.2.3.4, 172.70.1.1', 'HTTP_CF_CONNECTING_IP' => '1.2.3.4'));
+    check('1.2.3.4' === $d['ip'] && 'cloudflare' === $d['source'], 'Cloudflare behind a local proxy gives the visitor, not the edge');
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '5.6.7.8, 172.70.1.1'));
+    check('5.6.7.8' === $d['ip'], 'Without CF-Connecting-IP the walk continues past the Cloudflare hop');
+    // A visitor bypassing Cloudflare can't claim to be it: our proxy's hop is their own IP.
+    $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '172.70.1.1, 9.9.9.9', 'HTTP_CF_CONNECTING_IP' => '1.1.1.1'));
+    check('9.9.9.9' === $d['ip'] && 'proxy' === $d['source'], 'A forged Cloudflare hop and CF-Connecting-IP behind a real visitor IP are ignored');
     $d = ErrorVault_Traffic::client_ip_details(array('REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '8.8.8.8'));
     check('proxy' === $d['source'], 'Trusted proxy source is reported');
 

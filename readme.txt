@@ -4,7 +4,7 @@ Tags: error logging, debugging, error monitoring, php errors, developer tools, s
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.12.0
+Stable tag: 1.12.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,6 +74,10 @@ Yes! In the settings, you can add exclude patterns. Any error message containing
 Log in to your Error-Vault portal, add your site, and the API token will be displayed in the site settings.
 
 == Changelog ==
+
+= 1.12.1 =
+* Security: a malformed range in ERRORVAULT_TRUSTED_PROXIES (such as "203.0.113.0/" or "/abc") trusted every address, letting visitors choose their IP again. Malformed ranges are now skipped.
+* Fixed: with Cloudflare in front of a local proxy (nginx, Varnish, Docker), visitors showed as Cloudflare's IPs. The visitor's IP now comes from Cloudflare's header.
 
 = 1.12.0 =
 * Security: visitor IPs come from the connection itself. Cloudflare and proxy headers count only when the request really comes through them. Extra proxies: ERRORVAULT_TRUSTED_PROXIES or the errorvault_trusted_proxies filter.

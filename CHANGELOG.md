@@ -2,6 +2,14 @@
 
 All notable changes to ErrorVault WordPress Plugin will be documented in this file.
 
+## [1.12.1] - 2026-12-04
+
+### Security
+- **A malformed trusted-proxy range trusted every address.** A range in `ERRORVAULT_TRUSTED_PROXIES` or the `errorvault_trusted_proxies` filter with a bad prefix (`203.0.113.0/`, `/abc`, `/0`, a negative number, or one over 32 for IPv4 or 128 for IPv6) was read as `/0`, which matches every IPv4 address. Any visitor could then set their IP with `X-Forwarded-For`, which 1.12.0 had fixed. Malformed ranges are now skipped; other ranges in the list still apply.
+
+### Fixed
+- **Cloudflare in front of a local proxy recorded Cloudflare's IPs as visitors.** With Visitor → Cloudflare → nginx, Varnish or Docker on the same server → PHP, the connection comes from a local address and the proxy's `X-Forwarded-For` hop is a Cloudflare address, which wasn't trusted. A Cloudflare hop recorded by the site's own proxy is now trusted, and the visitor's IP is taken from `CF-Connecting-IP`. The hop is written by the site's own proxy, so a visitor going around Cloudflare can't fake it.
+
 ## [1.12.0] - 2026-12-02
 
 ### Fixed

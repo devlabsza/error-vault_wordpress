@@ -61,7 +61,8 @@ class ErrorVault_Traffic {
      * The visitor's IP. REMOTE_ADDR is the only value nobody outside can forge,
      * so forwarding headers count only when the connection really comes from
      * something that sets them:
-     *  - CF-Connecting-IP, when REMOTE_ADDR is one of Cloudflare's ranges;
+     *  - CF-Connecting-IP, when REMOTE_ADDR is one of Cloudflare's ranges, or
+     *    our own proxy says the connection came from one;
      *  - X-Forwarded-For / X-Real-IP, when REMOTE_ADDR is a trusted proxy:
      *    loopback, a private network address, or a range added with the
      *    errorvault_trusted_proxies filter or ERRORVAULT_TRUSTED_PROXIES
@@ -116,6 +117,16 @@ class ErrorVault_Traffic {
                 if (!filter_var($hop, FILTER_VALIDATE_IP)) {
                     break;
                 }
+                // Cloudflare in front of our own proxy (Cloudflare -> nginx,
+                // Varnish or Docker -> PHP): our proxy recorded a Cloudflare
+                // address, so Cloudflare's CF-Connecting-IP names the visitor.
+                if (self::ip_in_ranges($hop, self::CLOUDFLARE_RANGES)) {
+                    $cf = isset($server['HTTP_CF_CONNECTING_IP']) ? trim((string) $server['HTTP_CF_CONNECTING_IP']) : '';
+                    if (filter_var($cf, FILTER_VALIDATE_IP)) {
+                        return $result($cf, 'cloudflare');
+                    }
+                    continue;
+                }
                 if (!self::is_trusted_proxy($hop, $trusted)) {
                     return $result($hop, 'proxy');
                 }
@@ -164,7 +175,18 @@ class ErrorVault_Traffic {
             if (false === $net || strlen($net) !== strlen($packed)) {
                 continue;
             }
-            $bits = isset($parts[1]) ? (int) $parts[1] : strlen($net) * 8;
+            $max = strlen($net) * 8;
+            if (isset($parts[1])) {
+                // A typo here ('203.0.113.0/', '/abc', '/0') must not trust
+                // every address, so a prefix that isn't 1..32 (or 1..128) is skipped.
+                $prefix = trim($parts[1]);
+                if (!ctype_digit($prefix) || (int) $prefix < 1 || (int) $prefix > $max) {
+                    continue;
+                }
+                $bits = (int) $prefix;
+            } else {
+                $bits = $max;
+            }
             $bytes = intdiv($bits, 8);
             if (substr($packed, 0, $bytes) !== substr($net, 0, $bytes)) {
                 continue;
