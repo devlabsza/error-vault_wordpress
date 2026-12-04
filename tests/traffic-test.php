@@ -116,6 +116,8 @@ try {
     check('/?page&s' === ErrorVault_Traffic::path_of('/?s=secret+search&page=2'), 'Query values are dropped and keys sorted');
     check('/shop' === ErrorVault_Traffic::path_of('/shop'), 'Plain paths are unchanged');
     check('/?s' === ErrorVault_Traffic::path_of('?s=x'), 'An empty path becomes /');
+    check('/?' === ErrorVault_Traffic::path_of('/?=secret_value') || '/' === ErrorVault_Traffic::path_of('/?=secret_value'), 'An empty key never records the value');
+    check(false === strpos(ErrorVault_Traffic::path_of('/a?=secret_value&b=1'), 'secret'), 'An empty key among others never records the value');
     $line = ErrorVault_Traffic::detail_line(array('time' => 1, 'kind' => 'front', 'ip' => '1.1.1.1', 'method' => 'get', 'status' => 200, 'wall_ms' => 5, 'cpu_ms' => 3, 'path' => "/a\tb", 'ua' => "evil\nUA\tx"));
     check(10 === count(explode("\t", rtrim($line, "\n"))) && 1 === substr_count($line, "\n"), 'Tabs and newlines in fields cannot break the line format');
 
@@ -263,6 +265,15 @@ try {
     check(is_int($detected) && $detected >= 0, 'Detection returns a count or 0');
     $GLOBALS['ev_options']['errorvault_cpu_cores'] = array('cores' => 2, 'at' => time());
 
+    // The alert lock: a second holder is turned away instead of racing.
+    $inner = 'not run';
+    $outer = ErrorVault_Traffic::with_lock('alerts', function () use (&$inner) {
+        $inner = ErrorVault_Traffic::with_lock('alerts', function () { return 'ran'; });
+        return 'outer';
+    });
+    check('outer' === $outer && null === $inner, 'A held alert lock turns a second request away');
+    check('again' === ErrorVault_Traffic::with_lock('alerts', function () { return 'again'; }), 'The lock is released afterwards');
+
     // A recent failure to create the folder is not retried on every visit.
     ErrorVault_Traffic::set_dir(null);
     $GLOBALS['ev_options']['errorvault_traffic_dir'] = 'unavailable:' . time();
@@ -285,6 +296,7 @@ try {
     check(isset($GLOBALS['ev_transients']['errorvault_last_health_alert']), 'No folder: cooldowns fall back to a transient');
     $status = $monitor2->get_current_health_status();
     check('unavailable' === $status['traffic']['tracking'] && 0 === $status['traffic']['requests'], 'No folder: report says tracking is unavailable');
+    check(null === $status['cpu']['site_cpu_seconds_per_minute'] && null === $status['cpu']['site_share_percent'], 'No folder: this site\'s CPU share is unknown, not 0');
 } catch (Throwable $e) {
     fwrite(STDERR, 'FAIL: ' . $e->getMessage() . "\n" . $e->getTraceAsString() . "\n");
     exit(1);

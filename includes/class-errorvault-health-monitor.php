@@ -124,25 +124,33 @@ class ErrorVault_Health_Monitor {
             return;
         }
 
-        $last = $this->read_cooldowns();
+        // Check and claim the cooldowns under a lock, so simultaneous visits
+        // during a flood can't both pass, or overwrite each other's claims.
+        // A visit that finds the lock taken leaves alerting to the one holding it.
         $cooldown = isset($this->settings['alert_cooldown']) ? (int) $this->settings['alert_cooldown'] : 300;
-        $now = time();
+        $due = ErrorVault_Traffic::with_lock('alerts', function () use ($due, $cooldown) {
+            $last = $this->read_cooldowns();
+            $now = time();
 
-        foreach (array_keys($due) as $type) {
-            if (isset($last[$type]) && ($now - $last[$type]) < $cooldown) {
-                unset($due[$type]);
-            } else {
-                $last[$type] = $now;
+            foreach (array_keys($due) as $type) {
+                if (isset($last[$type]) && ($now - $last[$type]) < $cooldown) {
+                    unset($due[$type]);
+                } else {
+                    $last[$type] = $now;
+                }
             }
-        }
+
+            // Claim the cooldown before the slower work of building the alerts.
+            if (!empty($due)) {
+                $this->write_cooldowns($last);
+            }
+
+            return $due;
+        });
 
         if (empty($due)) {
             return;
         }
-
-        // Claim the cooldown before the slower work of building the alerts, so
-        // visits arriving meanwhile (a flood, say) don't each build and send one.
-        $this->write_cooldowns($last);
 
         foreach ($due as $type => $condition) {
             $alert = $this->build_alert($type, $condition);
@@ -230,20 +238,25 @@ class ErrorVault_Health_Monitor {
         if ('cpu_overload' === $type) {
             $load = $c['load'];
             $site = ErrorVault_Traffic::summarize(ErrorVault_Traffic::last_minutes(self::REPORT_MINUTES), 5);
-            $share = $this->site_share_percent($site['php']['cpu_seconds_per_minute'], $load[1]);
+            // Without traffic tracking, this site's PHP time isn't measured.
+            $site_cpu = ErrorVault_Traffic::available() ? $site['php']['cpu_seconds_per_minute'] : null;
+            $share = null === $site_cpu ? null : $this->site_share_percent($site_cpu, $load[1]);
 
             return array(
                 'type' => 'cpu_overload',
                 'severity' => $c['ratio'] >= ($c['threshold'] * 1.5) ? 'critical' : 'warning',
                 'message' => sprintf(
-                    'Server load average is %.2f on %d CPU core%s (%.0f%% of capacity). This is the whole server; on shared hosting it includes other sites. This site used %s CPU-seconds a minute over the last %d minutes%s.',
+                    'Server load average is %.2f on %d CPU core%s (%.0f%% of capacity). This is the whole server; on shared hosting it includes other sites.%s',
                     $load[0],
                     $c['cores'],
                     1 === $c['cores'] ? '' : 's',
                     $c['ratio'] * 100,
-                    $this->format_number($site['php']['cpu_seconds_per_minute']),
-                    self::REPORT_MINUTES,
-                    null === $share ? '' : sprintf(', about %s%% of that load', $this->format_number($share))
+                    null === $site_cpu ? '' : sprintf(
+                        ' This site used %s CPU-seconds a minute over the last %d minutes%s.',
+                        $this->format_number($site_cpu),
+                        self::REPORT_MINUTES,
+                        null === $share ? '' : sprintf(', about %s%% of that load', $this->format_number($share))
+                    )
                 ),
                 'data' => array(
                     'scope' => 'server',
@@ -253,7 +266,7 @@ class ErrorVault_Health_Monitor {
                     'cpu_cores' => $c['cores'],
                     'load_ratio' => round($c['ratio'], 2),
                     'threshold' => $c['threshold'],
-                    'site_cpu_seconds_per_minute' => $site['php']['cpu_seconds_per_minute'],
+                    'site_cpu_seconds_per_minute' => $site_cpu,
                     'site_share_percent' => $share,
                     'requests_per_minute' => $site['requests_per_minute'],
                     'top_ips' => $site['top_ips'],
@@ -279,7 +292,7 @@ class ErrorVault_Health_Monitor {
                 'type' => 'high_request_rate',
                 'severity' => $c['current'] >= ($c['threshold'] * 2) ? 'critical' : 'warning',
                 'message' => sprintf(
-                    'High request rate detected: %d requests/min from %d unique IPs',
+                    'High request rate detected: %d requests/min (%d unique IPs over the last 2 minutes)',
                     $c['current'],
                     $unique_ips
                 ),
@@ -424,7 +437,8 @@ class ErrorVault_Health_Monitor {
         $tracking = ErrorVault_Traffic::available();
         $traffic = ErrorVault_Traffic::summarize(ErrorVault_Traffic::last_minutes(self::REPORT_MINUTES), 10);
         $traffic['tracking'] = $tracking ? 'files' : 'unavailable';
-        $site_cpu = $traffic['php']['cpu_seconds_per_minute'];
+        // Without tracking, PHP time isn't measured: unknown, not zero.
+        $site_cpu = $tracking ? $traffic['php']['cpu_seconds_per_minute'] : null;
 
         // Disk info
         $disk_free = function_exists('disk_free_space') ? @disk_free_space(ABSPATH) : 0;
@@ -443,7 +457,7 @@ class ErrorVault_Health_Monitor {
                 'cores_known' => $cpu_cores > 0,
                 'load_percent' => $cpu_cores > 0 ? round(($load[0] / $cpu_cores) * 100, 1) : null,
                 'site_cpu_seconds_per_minute' => $site_cpu,
-                'site_share_percent' => $this->site_share_percent($site_cpu, $load[1] ?? 0),
+                'site_share_percent' => null === $site_cpu ? null : $this->site_share_percent($site_cpu, $load[1] ?? 0),
             ),
             'memory' => array(
                 'usage' => $memory_usage,
@@ -549,7 +563,7 @@ class ErrorVault_Health_Monitor {
         // Try nproc command
         if (function_exists('shell_exec')) {
             $nproc = @shell_exec('nproc 2>/dev/null');
-            if ($nproc !== null && is_numeric(trim($nproc))) {
+            if ($nproc !== null && is_numeric(trim($nproc)) && (int) trim($nproc) > 0) {
                 return (int) trim($nproc);
             }
         }
@@ -557,7 +571,7 @@ class ErrorVault_Health_Monitor {
         // Try sysctl (macOS)
         if (function_exists('shell_exec')) {
             $sysctl = @shell_exec('sysctl -n hw.ncpu 2>/dev/null');
-            if ($sysctl !== null && is_numeric(trim($sysctl))) {
+            if ($sysctl !== null && is_numeric(trim($sysctl)) && (int) trim($sysctl) > 0) {
                 return (int) trim($sysctl);
             }
         }

@@ -9,6 +9,11 @@ All notable changes to ErrorVault WordPress Plugin will be documented in this fi
 
 ### Fixed
 - **Cloudflare in front of a local proxy recorded Cloudflare's IPs as visitors.** With Visitor → Cloudflare → nginx, Varnish or Docker on the same server → PHP, the connection comes from a local address and the proxy's `X-Forwarded-For` hop is a Cloudflare address, which wasn't trusted. A Cloudflare hop recorded by the site's own proxy is now trusted, and the visitor's IP is taken from `CF-Connecting-IP`. The hop is written by the site's own proxy, so a visitor going around Cloudflare can't fake it.
+- **Query values could be recorded.** A parameter with an empty name (`/?=value`) recorded the value in the traffic paths, because `strtok()` skips a leading `=`. Only parameter names are recorded now.
+- **"About 0% of the load" without traffic tracking.** When the traffic folder can't be created, this site's PHP time isn't measured. Reports now send `site_cpu_seconds_per_minute` and `site_share_percent` as null, and CPU alerts leave out the site's share.
+- **Simultaneous alerts during a flood.** Cooldowns were checked and claimed without a lock, so visits at the same moment could each send an alert or overwrite another alert type's cooldown. They are now claimed under a file lock; a visit that finds it taken leaves alerting to the other. Temporary state files also get unique names.
+- The request-rate alert says its unique-IP count covers the last 2 minutes, since the rate is for this minute.
+- A core count of 0 from `nproc` or `sysctl` now falls through to the next method instead of being used.
 
 ## [1.12.0] - 2026-12-02
 

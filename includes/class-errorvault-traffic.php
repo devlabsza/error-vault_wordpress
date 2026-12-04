@@ -325,7 +325,9 @@ class ErrorVault_Traffic {
         $path = substr($uri, 0, $q);
         $keys = array();
         foreach (explode('&', substr($uri, $q + 1)) as $pair) {
-            $key = urldecode(strtok($pair, '='));
+            // Not strtok(): it skips a leading '=', so '?=secret' would record the value.
+            $parts = explode('=', $pair, 2);
+            $key = urldecode($parts[0]);
             if ('' !== $key) {
                 $keys[$key] = true;
             }
@@ -563,7 +565,7 @@ class ErrorVault_Traffic {
         }
         // Write then rename, so a reader never sees a half-written file (which
         // would read as "no cooldowns" and let an alert repeat).
-        $tmp = $file . '.' . getmypid() . '.tmp';
+        $tmp = $file . '.' . getmypid() . '.' . str_replace('.', '', uniqid('', true)) . '.tmp';
         if (false === @file_put_contents($tmp, json_encode($data))) {
             return false;
         }
@@ -572,6 +574,32 @@ class ErrorVault_Traffic {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Run $fn while holding an exclusive lock on $name, or return null without
+     * running it if another request holds the lock (or locking isn't possible
+     * because the traffic folder is unavailable, in which case $fn runs anyway).
+     */
+    public static function with_lock($name, callable $fn) {
+        $file = self::path('lock-' . $name, true);
+        if (null === $file) {
+            return $fn();
+        }
+        $handle = @fopen($file, 'c');
+        if (!$handle) {
+            return $fn();
+        }
+        if (!flock($handle, LOCK_EX | LOCK_NB)) {
+            fclose($handle);
+            return null;
+        }
+        try {
+            return $fn();
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
+        }
     }
 
     /* ------------------------------------------------------------------
