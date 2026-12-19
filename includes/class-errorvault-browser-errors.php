@@ -26,8 +26,8 @@ class ErrorVault_Browser_Errors {
     public static function init() {
         add_action(self::REFRESH_HOOK, array(__CLASS__, 'refresh'));
         add_action('wp_head', array(__CLASS__, 'print_script'), 1);
-        add_action('update_option_errorvault_settings', array(__CLASS__, 'refresh_soon'));
-        add_action('add_option_errorvault_settings', array(__CLASS__, 'refresh_soon'));
+        add_action('update_option_errorvault_settings', array(__CLASS__, 'settings_saved'), 10, 2);
+        add_action('add_option_errorvault_settings', array(__CLASS__, 'settings_added'), 10, 2);
 
         if (!wp_next_scheduled(self::REFRESH_HOOK)) {
             wp_schedule_event(time() + 300, 'twicedaily', self::REFRESH_HOOK);
@@ -36,6 +36,21 @@ class ErrorVault_Browser_Errors {
 
     public static function deactivate() {
         wp_clear_scheduled_hook(self::REFRESH_HOOK);
+    }
+
+    /** A different API token means a different site: stop using the old key at once. */
+    public static function settings_saved($old, $new) {
+        $old_token = is_array($old) && isset($old['api_token']) ? $old['api_token'] : '';
+        $new_token = is_array($new) && isset($new['api_token']) ? $new['api_token'] : '';
+        if ($old_token !== $new_token) {
+            delete_option(self::CONFIG_OPTION);
+        }
+        self::refresh_soon();
+    }
+
+    public static function settings_added($option, $value) {
+        delete_option(self::CONFIG_OPTION);
+        self::refresh_soon();
     }
 
     public static function refresh_soon() {
@@ -116,10 +131,11 @@ class ErrorVault_Browser_Errors {
         return <<<JS
 (function(c){var max=5,sent=0,seen={},q=[],t,ext=/(chrome|moz|safari|safari-web|ms-browser)-extension:/;
 function clean(u){return u?String(u).split(/[?#]/)[0]:null}
+function cleanStack(st){return String(st).replace(/(\w+:\/\/[^\s?#()]+)[?#][^\s():]*/g,'$1').slice(0,8000)}
 function add(m,f,l,col,st){if(sent>=max)return;m=String(m||'').slice(0,1000);
 if(!m||/^(Uncaught )?Script error\.?$/i.test(m)||ext.test(f||'')||ext.test(st||''))return;
 var id=m+'|'+f+'|'+l;if(seen[id])return;seen[id]=1;sent++;
-q.push({message:m,file:clean(f),line:l||null,column:col||null,stack:st?String(st).slice(0,8000):null,url:clean(location.href)});
+q.push({message:m,file:clean(f),line:l||null,column:col||null,stack:st?cleanStack(st):null,url:clean(location.href)});
 clearTimeout(t);t=setTimeout(flush,1000)}
 function flush(){if(!q.length)return;var b=JSON.stringify({key:c.k,errors:q.splice(0,5)});
 try{if(navigator.sendBeacon&&navigator.sendBeacon(c.e,new Blob([b],{type:'text/plain'})))return}catch(x){}

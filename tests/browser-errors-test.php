@@ -61,6 +61,17 @@ $GLOBALS['next_get'] = array('code' => 401, 'body' => '{}');
 ErrorVault_Browser_Errors::refresh();
 check('401 removes it', get_option('errorvault_browser_config', null) === null);
 
+// A new API token drops the old site's key straight away, even if the refresh then fails.
+update_option('errorvault_browser_config', ErrorVault_Browser_Errors::validated($good));
+ErrorVault_Browser_Errors::settings_saved(array('api_token' => 'site-a'), array('api_token' => 'site-b'));
+$GLOBALS['next_get'] = 'wp_error';
+ErrorVault_Browser_Errors::refresh();
+check('token change clears the cached key', get_option('errorvault_browser_config', null) === null);
+update_option('errorvault_browser_config', ErrorVault_Browser_Errors::validated($good));
+ErrorVault_Browser_Errors::settings_saved(array('api_token' => 'site-a', 'x' => 1), array('api_token' => 'site-a', 'x' => 2));
+check('other settings changes keep it', get_option('errorvault_browser_config')['enabled'] === true);
+delete_option('errorvault_browser_config');
+
 // Printing
 check('nothing printed without config', printed() === '');
 update_option('errorvault_browser_config', ErrorVault_Browser_Errors::validated($good));
@@ -85,7 +96,7 @@ Object.defineProperty(global,'navigator',{configurable:true,value:{sendBeacon:fu
 global.fetch=function(){throw new Error('fetch should not be used')};
 function fire(t,ev){(handlers[t]||[]).forEach(function(f){f(ev)})}
 SCRIPT
-fire('error',{target:window,message:'Uncaught TypeError: x is undefined',filename:'https://shop.example/a.js?ver=1',lineno:3,colno:9,error:{stack:'at a.js:3:9'}});
+fire('error',{target:window,message:'Uncaught TypeError: x is undefined',filename:'https://shop.example/a.js?ver=1',lineno:3,colno:9,error:{stack:'TypeError\n    at f (https://shop.example/a.js?token=SECRET:3:9)\n    at https://shop.example/b.js#frag:1:2'}});
 fire('error',{target:window,message:'Uncaught TypeError: x is undefined',filename:'https://shop.example/a.js?ver=1',lineno:3,colno:9});
 fire('error',{target:window,message:'Script error.',filename:'',lineno:0});
 fire('error',{target:window,message:'Boom',filename:'chrome-extension://abc/inject.js',lineno:1});
@@ -107,6 +118,7 @@ NODE;
     check('at most 5 per page', count($sent) === 5);
     check('duplicates, Script error, extensions and resource errors skipped', $sent[0]['message'] === 'Uncaught TypeError: x is undefined' && $sent[1]['message'] === 'Unhandled promise rejection: fetch failed');
     check('query strings dropped', $sent[0]['file'] === 'https://shop.example/a.js' && $sent[0]['url'] === 'https://shop.example/checkout/');
+    check('query strings dropped inside the stack, line numbers kept', strpos($sent[0]['stack'], 'SECRET') === false && strpos($sent[0]['stack'], 'frag') === false && strpos($sent[0]['stack'], 'https://shop.example/a.js:3:9') !== false && strpos($sent[0]['stack'], 'https://shop.example/b.js:1:2') !== false);
 } else {
     echo "(node not found: skipped script checks)\n";
 }
