@@ -131,7 +131,7 @@ class ErrorVault_Browser_Errors {
         return <<<JS
 (function(c){var max=5,sent=0,seen={},q=[],t,ext=/(chrome|moz|safari|safari-web|ms-browser)-extension:/;
 function clean(u){return u?String(u).split(/[?#]/)[0]:null}
-function cleanStack(st){return String(st).replace(/(\w+:\/\/[^\s?#()]+)[?#][^\s():]*/g,'$1').slice(0,8000)}
+function cleanStack(st){return String(st).replace(/(\w+:\/\/[^\s?#()]+)[?#]\S*?(:\d+(?::\d+)?)?(?=\)?(?:\s|$))/g,'$1$2').slice(0,8000)}
 function add(m,f,l,col,st){if(sent>=max)return;m=String(m||'').slice(0,1000);
 if(!m||/^(Uncaught )?Script error\.?$/i.test(m)||ext.test(f||'')||ext.test(st||''))return;
 var id=m+'|'+f+'|'+l;if(seen[id])return;seen[id]=1;sent++;
