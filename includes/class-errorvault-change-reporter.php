@@ -31,6 +31,13 @@ class ErrorVault_Change_Reporter {
         add_action('_core_updated_successfully', array(__CLASS__, 'core_updated'), 20, 1);
         add_action(self::FLUSH_HOOK, array(__CLASS__, 'flush'));
 
+        // Changes left queued (say, recorded before the site was connected)
+        // go out once there's a token.
+        $settings = get_option('errorvault_settings', array());
+        if (!empty($settings['api_token']) && get_option(self::QUEUE_OPTION, array()) && !wp_next_scheduled(self::FLUSH_HOOK)) {
+            wp_schedule_single_event(time() + 60, self::FLUSH_HOOK);
+        }
+
         // Remember the versions installed now, so the first update after
         // installing this plugin can say what it updated from.
         if (false === get_option(self::KNOWN_OPTION, false)) {
@@ -147,6 +154,7 @@ class ErrorVault_Change_Reporter {
         }
 
         $queue[] = array_filter(array(
+            'id' => uniqid('', true),
             'kind' => $kind,
             'subject' => self::clip($subject, 200),
             'name' => self::clip($name, 300),
@@ -173,51 +181,75 @@ class ErrorVault_Change_Reporter {
         if (empty($queue) || !is_array($queue)) {
             return;
         }
-        $taken = count($queue);
 
         $settings = get_option('errorvault_settings', array());
         if (empty($settings['api_token'])) {
+            // Not connected yet: try again later (init() also retries once a token is saved).
+            if (!wp_next_scheduled(self::FLUSH_HOOK)) {
+                wp_schedule_single_event(time() + HOUR_IN_SECONDS, self::FLUSH_HOOK);
+            }
             return;
         }
 
         // The portal ignores times more than two days old, so drop those.
         $cutoff = time() - 2 * DAY_IN_SECONDS;
-        $queue = array_values(array_filter($queue, function ($change) use ($cutoff) {
-            return isset($change['occurred_at']) && strtotime($change['occurred_at']) >= $cutoff;
+        $send = array();
+        $stale = array();
+        foreach ($queue as $change) {
+            $id = isset($change['id']) ? $change['id'] : null;
+            if (isset($change['occurred_at']) && strtotime($change['occurred_at']) >= $cutoff) {
+                $send[] = $change;
+            } elseif (null !== $id) {
+                $stale[] = $id;
+            }
+        }
+
+        $sent = false;
+        if (!empty($send)) {
+            $body = array_map(function ($change) {
+                unset($change['id']);
+                return $change;
+            }, $send);
+
+            $response = wp_remote_post(ErrorVault_Security_Scanner::api_base() . '/changes', array(
+                'timeout' => 10,
+                'headers' => ErrorVault_Security_Scanner::headers(),
+                'body' => wp_json_encode(array('changes' => $body)),
+            ));
+
+            $code = is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
+            // Sent, or refused as invalid (sending the same again won't help).
+            $sent = ($code >= 200 && $code < 300) || 422 === $code;
+        }
+
+        // Remove only what was sent (or is stale), by id, from the queue as it
+        // is now: changes queued while the request was out are kept.
+        $done = $stale;
+        if ($sent) {
+            foreach ($send as $change) {
+                if (isset($change['id'])) {
+                    $done[] = $change['id'];
+                }
+            }
+        }
+
+        $current = get_option(self::QUEUE_OPTION, array());
+        $remaining = array_values(array_filter(is_array($current) ? $current : array(), function ($change) use ($done, $sent, $cutoff) {
+            if (isset($change['id'])) {
+                return !in_array($change['id'], $done, true);
+            }
+            // Entries without an id (none are written that way): drop once sent or stale.
+            return !$sent && isset($change['occurred_at']) && strtotime($change['occurred_at']) >= $cutoff;
         }));
 
-        if (empty($queue)) {
-            $current = get_option(self::QUEUE_OPTION, array());
-            $remaining = is_array($current) ? array_slice($current, $taken) : array();
-            empty($remaining) ? delete_option(self::QUEUE_OPTION) : update_option(self::QUEUE_OPTION, array_values($remaining), false);
+        if (empty($remaining)) {
+            delete_option(self::QUEUE_OPTION);
             return;
         }
 
-        $response = wp_remote_post(ErrorVault_Security_Scanner::api_base() . '/changes', array(
-            'timeout' => 10,
-            'headers' => ErrorVault_Security_Scanner::headers(),
-            'body' => wp_json_encode(array('changes' => $queue)),
-        ));
-
-        $code = is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
-
-        // Sent, or refused as invalid (sending the same again won't help).
-        if (($code >= 200 && $code < 300) || 422 === $code) {
-            // Changes queued while this request was out stay queued.
-            $current = get_option(self::QUEUE_OPTION, array());
-            $remaining = is_array($current) ? array_slice($current, $taken) : array();
-            if (empty($remaining)) {
-                delete_option(self::QUEUE_OPTION);
-            } else {
-                update_option(self::QUEUE_OPTION, array_values($remaining), false);
-                wp_schedule_single_event(time() + 15, self::FLUSH_HOOK);
-            }
-            return;
-        }
-
-        update_option(self::QUEUE_OPTION, $queue, false);
+        update_option(self::QUEUE_OPTION, $remaining, false);
         if (!wp_next_scheduled(self::FLUSH_HOOK)) {
-            wp_schedule_single_event(time() + HOUR_IN_SECONDS, self::FLUSH_HOOK);
+            wp_schedule_single_event(time() + ($sent ? 15 : HOUR_IN_SECONDS), self::FLUSH_HOOK);
         }
     }
 

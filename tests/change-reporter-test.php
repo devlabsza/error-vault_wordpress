@@ -113,5 +113,41 @@ ErrorVault_Change_Reporter::flush();
 $GLOBALS['during_post'] = null;
 check('a change queued during the send stays queued', count(queue()) === 1 && queue()[0]['subject'] === 'b');
 
+// A failed send while another change is queued keeps both.
+reset_queue();
+ErrorVault_Change_Reporter::queue('plugin_activated', 'c', 'C', null, '1');
+$GLOBALS['during_post'] = function () { ErrorVault_Change_Reporter::queue('plugin_activated', 'd', 'D', null, '1'); };
+$GLOBALS['next_response'] = array('code' => 503);
+ErrorVault_Change_Reporter::flush();
+$GLOBALS['during_post'] = null;
+check('failed send keeps the batch and the new change', array_column(queue(), 'subject') === array('c', 'd'));
+
+// A full queue that gains a change during a successful send keeps the new one.
+reset_queue();
+for ($i = 0; $i < 50; $i++) { ErrorVault_Change_Reporter::queue('plugin_activated', 'f' . $i, 'F', null, '1'); }
+$GLOBALS['during_post'] = function () { ErrorVault_Change_Reporter::queue('plugin_activated', 'late', 'L', null, '1'); };
+$GLOBALS['next_response'] = array('code' => 201);
+ErrorVault_Change_Reporter::flush();
+$GLOBALS['during_post'] = null;
+check('at capacity, the change queued during the send survives', array_column(queue(), 'subject') === array('late'));
+
+// The id never goes to the portal.
+reset_queue();
+ErrorVault_Change_Reporter::queue('plugin_activated', 'e', 'E', null, '1');
+ErrorVault_Change_Reporter::flush();
+check('ids are not sent', !isset($GLOBALS['posts'][0]['body']['changes'][0]['id']));
+
+// Without a token, a retry is scheduled; once a token exists, init() schedules a send.
+reset_queue();
+ErrorVault_Change_Reporter::queue('plugin_activated', 'g', 'G', null, '1');
+$GLOBALS['options']['errorvault_settings'] = array();
+$GLOBALS['scheduled'] = array();
+ErrorVault_Change_Reporter::flush();
+check('no token: kept and retried later', count(queue()) === 1 && in_array(ErrorVault_Change_Reporter::FLUSH_HOOK, $GLOBALS['scheduled'], true) && empty($GLOBALS['posts']));
+$GLOBALS['options']['errorvault_settings'] = array('api_token' => 'token');
+$GLOBALS['scheduled'] = array();
+ErrorVault_Change_Reporter::init();
+check('token saved: init schedules a send', in_array(ErrorVault_Change_Reporter::FLUSH_HOOK, $GLOBALS['scheduled'], true));
+
 echo "\n{$passed} passed, {$failed} failed\n";
 exit($failed ? 1 : 0);
