@@ -2,6 +2,12 @@
 
 All notable changes to ErrorVault WordPress Plugin will be documented in this file.
 
+## [1.13.0] - 2026-12-19
+
+### Added
+- **Plugin, theme and WordPress changes are reported as they happen.** Updates, installs, activations, deactivations and removals of plugins, theme updates and switches, and WordPress core updates are sent to Error-Vault with the time they happened. The dashboard shows them on each error ("Changes before it started"), so an error that began after an update points straight at it. Before this, the dashboard could only work changes out from the daily security scan, to within a day.
+- Changes are queued and sent by a cron event a few seconds later, never during the request that made them. A failed send is retried within the hour; at most 50 changes are kept, and changes older than two days are dropped.
+
 ## [1.12.1] - 2026-12-04
 
 ### Security
