@@ -2,6 +2,12 @@
 
 All notable changes to ErrorVault WordPress Plugin will be documented in this file.
 
+## [1.14.0] - 2026-12-19
+
+### Added
+- **JavaScript error capture**, switched on per site in the Error-Vault dashboard (off by default). While it is on, a small script at the top of each front-end page reports uncaught JavaScript errors and unhandled promise rejections. It sends at most 5 distinct errors per page view, skips the opaque "Script error." from cross-origin scripts and errors from browser extensions, and drops query strings from URLs. It uses a public browser key that can only add browser errors; the site's API token never reaches the page.
+- The plugin asks the dashboard for the setting twice a day and when its settings are saved, so switching capture on or off takes effect within about 12 hours (sooner if you save the plugin settings).
+
 ## [1.13.0] - 2026-12-19
 
 ### Added

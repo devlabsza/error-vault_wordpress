@@ -3,7 +3,7 @@
  * Plugin Name: Error-Vault
  * Plugin URI: https://error-vault.com
  * Description: Send PHP errors to your Error-Vault dashboard for centralized error monitoring.
- * Version: 1.13.0
+ * Version: 1.14.0
  * Requires at least: 5.8
  * Requires PHP: 7.4
  * Author: Error-Vault
@@ -19,7 +19,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Define plugin constants
-define('ERRORVAULT_VERSION', '1.13.0');
+define('ERRORVAULT_VERSION', '1.14.0');
 define('ERRORVAULT_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('ERRORVAULT_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('ERRORVAULT_PLUGIN_BASENAME', plugin_basename(__FILE__));
@@ -37,6 +37,7 @@ require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-content-drafts.p
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-security-hardening.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-updater.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-change-reporter.php';
+require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-errorvault-browser-errors.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-cron.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-backup-manager.php';
 require_once ERRORVAULT_PLUGIN_DIR . 'includes/class-ev-db-exporter.php';
@@ -76,6 +77,9 @@ function errorvault_init() {
 
     // Report plugin, theme and WordPress updates to the dashboard as they happen
     ErrorVault_Change_Reporter::init();
+
+    // JavaScript error capture, when switched on in the dashboard
+    ErrorVault_Browser_Errors::init();
 }
 add_action('plugins_loaded', 'errorvault_init');
 
@@ -176,6 +180,7 @@ function errorvault_deactivate() {
     ErrorVault_Health_Monitor::deactivate();
 
     ErrorVault_Change_Reporter::deactivate();
+    ErrorVault_Browser_Errors::deactivate();
     
     // Clean up heartbeat cron
     wp_clear_scheduled_hook('errorvault_heartbeat');

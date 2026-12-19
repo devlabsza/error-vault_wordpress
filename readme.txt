@@ -4,7 +4,7 @@ Tags: error logging, debugging, error monitoring, php errors, developer tools, s
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.13.0
+Stable tag: 1.14.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -74,6 +74,9 @@ Yes! In the settings, you can add exclude patterns. Any error message containing
 Log in to your Error-Vault portal, add your site, and the API token will be displayed in the site settings.
 
 == Changelog ==
+
+= 1.14.0 =
+* Added: JavaScript error capture for the front end, switched on per site in the Error-Vault dashboard. Reports up to 5 distinct errors per page view, with a public key that can only add browser errors.
 
 = 1.13.0 =
 * Added: plugin, theme and WordPress updates, installs, activations and removals are reported to Error-Vault as they happen, so the dashboard can show what changed just before an error started.
